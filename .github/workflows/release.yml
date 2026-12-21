@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            kind: linux
+          - name: windows-x86_64
+            runner: windows-latest
+            kind: windows
+          - name: macos
+            runner: macos-latest
+            kind: macos
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install Linux build dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            pkg-config
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Linux and Windows executable
+        if: matrix.kind != 'macos'
+        run: cargo build --release --locked
+
+      - name: Build macOS application
+        if: matrix.kind == 'macos'
+        run: ./scripts/build_macos_app.sh
+
+      - name: Package Linux archive
+        if: matrix.kind == 'linux'
+        run: |
+          package="target/package/AIRook-${{ matrix.name }}"
+          mkdir -p "$package"
+          cp target/release/airook LICENSE THIRD_PARTY_NOTICES.md "$package/"
+          tar -czf "target/AIRook-${{ matrix.name }}.tar.gz" -C target/package "AIRook-${{ matrix.name }}"
+
+      - name: Package Windows archive
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $package = "target/package/AIRook-${{ matrix.name }}"
+          New-Item -ItemType Directory -Force $package | Out-Null
+          Copy-Item target/release/airook.exe, LICENSE, THIRD_PARTY_NOTICES.md $package
+          Compress-Archive -Path "$package/*" -DestinationPath "target/AIRook-${{ matrix.name }}.zip"
+
+      - name: Package macOS archive
+        if: matrix.kind == 'macos'
+        run: |
+          mkdir -p target/package
+          cp -R target/macos/AIRook.app target/package/
+          tar -czf "target/AIRook-${{ matrix.name }}.tar.gz" -C target/package AIRook.app
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIRook-${{ matrix.name }}
+          path: target/AIRook-*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    environment: release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

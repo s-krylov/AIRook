@@ -6,7 +6,7 @@ APP_NAME="AIRook"
 BUNDLE="$ROOT/target/macos/$APP_NAME.app"
 VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT/Cargo.toml")"
 
-cargo build --release --manifest-path "$ROOT/Cargo.toml"
+cargo build --release --locked --manifest-path "$ROOT/Cargo.toml"
 
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp "$ROOT/target/release/airook" "$BUNDLE/Contents/MacOS/airook"

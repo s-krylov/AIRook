@@ -191,6 +191,7 @@ impl Default for Session {
 }
 
 const AI_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone)]
@@ -540,7 +541,7 @@ fn run_with_fallback(
             control.run(|| attempt(false))
         }
         Err(e) if is_retryable(&e) => {
-            control.sleep(Duration::from_millis(400))?;
+            control.sleep(RETRY_BACKOFF)?;
             control.run(|| attempt(true))
         }
         Err(e) => Err(e),

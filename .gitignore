@@ -1,6 +1,5 @@
 /target
 .env
 airook.db
-/.taskman/
-/chess-app-icons/
-/chess-app-icons-screenshots/
+
+.openidea

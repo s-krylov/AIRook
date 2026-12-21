@@ -50,4 +50,10 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "$BUNDLE/Contents/Info.plist"
+
+# The linker signs only the Mach-O. Sign the complete bundle as well so its
+# resources are sealed and Gatekeeper does not report the app as damaged.
+codesign --force --sign - --options runtime --timestamp=none "$BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+
 printf '%s\n' "$BUNDLE"

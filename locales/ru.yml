@@ -126,6 +126,8 @@ errors:
   encode_captures: "не удалось сериализовать взятые фигуры: %{detail}"
   saved_game_not_found: "сохранение %{id} не найдено"
   db_worker_start: "не удалось запустить поток базы данных: %{detail}"
+  ai_cancelled: "запрос к AI отменён"
+  ai_worker_start_failed: "не удалось запустить поток AI: %{detail}"
   ai_worker_stopped: "поток AI неожиданно завершил работу"
   db_worker_stopped: "поток базы данных остановлен"
   config_crypto: "ошибка шифрования: %{detail}"

@@ -126,6 +126,8 @@ errors:
   encode_captures: "Geschlagene Figuren konnten nicht serialisiert werden: %{detail}"
   saved_game_not_found: "Spielstand %{id} nicht gefunden"
   db_worker_start: "Datenbank-Worker konnte nicht gestartet werden: %{detail}"
+  ai_cancelled: "KI-Anfrage abgebrochen"
+  ai_worker_start_failed: "Der KI-Worker konnte nicht gestartet werden: %{detail}"
   ai_worker_stopped: "Der KI-Worker wurde unerwartet beendet"
   db_worker_stopped: "Der Datenbank-Worker wurde angehalten"
   config_crypto: "Verschlüsselungsfehler: %{detail}"

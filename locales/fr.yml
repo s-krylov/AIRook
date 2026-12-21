@@ -126,6 +126,8 @@ errors:
   encode_captures: "impossible de sérialiser les pièces capturées : %{detail}"
   saved_game_not_found: "partie sauvegardée %{id} introuvable"
   db_worker_start: "impossible de démarrer le thread de base de données : %{detail}"
+  ai_cancelled: "requête IA annulée"
+  ai_worker_start_failed: "impossible de démarrer le thread de l'IA : %{detail}"
   ai_worker_stopped: "le thread de l'IA s'est arrêté inopinément"
   db_worker_stopped: "le thread de base de données s'est arrêté"
   config_crypto: "erreur de chiffrement : %{detail}"

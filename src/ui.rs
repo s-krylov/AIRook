@@ -771,9 +771,13 @@ impl ChessApp {
         let Some(session) = self.game_session.as_ref() else {
             return;
         };
-        if self.worker.request_move(&self.services.ai_client, session) {
-            self.error = None;
-            self.status = StatusMsg::AiThinking;
+        match self.worker.request_move(&self.services.ai_client, session) {
+            Ok(true) => {
+                self.error = None;
+                self.status = StatusMsg::AiThinking;
+            }
+            Ok(false) => {}
+            Err(error) => self.set_error(AppError::AiMove(error)),
         }
     }
 
@@ -782,12 +786,16 @@ impl ChessApp {
             return;
         };
         let language = Language::from_code(self.services.config.network.language.as_deref());
-        if self
+        match self
             .worker
             .request_hint(&self.services.ai_client, session, language)
         {
-            self.error = None;
-            self.status = StatusMsg::AiHintThinking;
+            Ok(true) => {
+                self.error = None;
+                self.status = StatusMsg::AiHintThinking;
+            }
+            Ok(false) => {}
+            Err(error) => self.set_error(AppError::AiHint(error)),
         }
     }
 

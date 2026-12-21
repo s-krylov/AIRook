@@ -126,6 +126,8 @@ errors:
   encode_captures: "failed to serialize captured pieces: %{detail}"
   saved_game_not_found: "saved game %{id} not found"
   db_worker_start: "failed to start the database worker: %{detail}"
+  ai_cancelled: "AI request cancelled"
+  ai_worker_start_failed: "failed to start the AI worker: %{detail}"
   ai_worker_stopped: "the AI worker stopped unexpectedly"
   db_worker_stopped: "database worker stopped"
   config_crypto: "encryption error: %{detail}"

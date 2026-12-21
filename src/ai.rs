@@ -4,8 +4,9 @@ use chess::Color;
 use rust_i18n::t;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum HttpErrorKind {
@@ -50,6 +51,11 @@ pub enum AiError {
     },
     NotLegal {
         move_uci: String,
+    },
+    Cancelled,
+    DeadlineExceeded,
+    WorkerStartFailed {
+        detail: String,
     },
     WorkerStopped,
 }
@@ -96,6 +102,11 @@ impl std::fmt::Display for AiError {
             }
             AiError::NotLegal { move_uci } => {
                 t!("errors.not_legal", move_uci = move_uci.clone()).to_string()
+            }
+            AiError::Cancelled => t!("errors.ai_cancelled").to_string(),
+            AiError::DeadlineExceeded => t!("errors.net_timeout").to_string(),
+            AiError::WorkerStartFailed { detail } => {
+                t!("errors.ai_worker_start_failed", detail = detail.clone()).to_string()
             }
             AiError::WorkerStopped => t!("errors.ai_worker_stopped").to_string(),
         };
@@ -179,6 +190,83 @@ impl Default for Session {
     }
 }
 
+const AI_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone)]
+pub(crate) struct RequestControl {
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl RequestControl {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + AI_OPERATION_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline,
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<(), AiError> {
+        if self.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(AiError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    fn run<T>(&self, operation: impl FnOnce() -> Result<T, AiError>) -> Result<T, AiError> {
+        self.check()?;
+        let result = operation();
+        self.check()?;
+        result
+    }
+
+    fn remaining(&self) -> Result<Duration, AiError> {
+        self.check()?;
+        Ok(self.deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn sleep(&self, duration: Duration) -> Result<(), AiError> {
+        let started = Instant::now();
+        loop {
+            self.check()?; // return error and exit loop
+            let remaining = duration.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(CANCELLATION_POLL_INTERVAL));
+        }
+    }
+}
+
+pub(crate) struct HintRequest<'a> {
+    pub(crate) fen: &'a str,
+    pub(crate) difficulty: Difficulty,
+    pub(crate) human_color: Color,
+    pub(crate) legal_moves: &'a [String],
+    pub(crate) language_name: &'a str,
+    pub(crate) context: &'a RequestControl,
+}
+
 #[derive(Clone)]
 pub struct AiClient {
     api_key: Option<String>,
@@ -247,7 +335,8 @@ impl AiClient {
 
     /// Resolve the model name: explicit env/default wins, otherwise ask the
     /// local server for the first available model.
-    fn resolve_model(&self) -> Result<String, AiError> {
+    fn resolve_model(&self, context: &RequestControl) -> Result<String, AiError> {
+        context.check()?;
         if let Some(m) = &self.model {
             return Ok(m.clone());
         }
@@ -255,7 +344,7 @@ impl AiClient {
             return Ok(model.clone());
         }
         let url = format!("{}/models", self.base_url);
-        let resp = self.client.get(&url).send()?;
+        let resp = self.client.get(&url).timeout(context.remaining()?).send()?;
         let status = resp.status();
         let text = resp.text()?;
         if !status.is_success() {
@@ -277,12 +366,13 @@ impl AiClient {
     }
 
     /// Ask the model for the AI's move in the current position.
-    pub fn get_move(
+    pub(crate) fn get_move(
         &self,
         session: &mut Session,
         fen: &str,
         difficulty: Difficulty,
         legal_moves: &[String],
+        context: &RequestControl,
     ) -> Result<String, AiError> {
         let prompt = format!(
             "You are a chess player.\nFEN: {fen}\nLegal moves (UCI format, e.g. e2e4 or e7e8q): {}\n\
@@ -292,7 +382,7 @@ impl AiClient {
             legal_moves.join(" "),
             desc = difficulty.prompt_description(),
         );
-        let parsed = self.complete(session, &prompt, |raw| {
+        let parsed = self.complete(session, &prompt, context, |raw| {
             validate_move_reply(raw, legal_moves)
         })?;
         let mv = parsed.move_uci.trim().to_lowercase();
@@ -303,15 +393,19 @@ impl AiClient {
     }
 
     /// Ask the model for a recommendation for the human player.
-    pub fn get_hint(
+    pub(crate) fn get_hint(
         &self,
         session: &mut Session,
-        fen: &str,
-        difficulty: Difficulty,
-        human_color: Color,
-        legal_moves: &[String],
-        language_name: &str,
+        request: HintRequest<'_>,
     ) -> Result<String, AiError> {
+        let HintRequest {
+            fen,
+            difficulty,
+            human_color,
+            legal_moves,
+            language_name,
+            context,
+        } = request;
         let color_word = if human_color == Color::White {
             "white"
         } else {
@@ -325,7 +419,7 @@ impl AiClient {
             legal_moves.join(" "),
             desc = difficulty.prompt_description(),
         );
-        let parsed = self.complete(session, &prompt, |raw| {
+        let parsed = self.complete(session, &prompt, context, |raw| {
             validate_move_reply(raw, legal_moves)
         })?;
         let mv = parsed.move_uci.trim().to_lowercase();
@@ -346,8 +440,13 @@ impl AiClient {
     /// One HTTP attempt. `with_format` adds `response_format: json_object`;
     /// local servers without support for it reject it, so callers may retry
     /// without it.
-    fn chat_once(&self, messages: &[Value], with_format: bool) -> Result<String, AiError> {
-        let model = self.resolve_model()?;
+    fn chat_once(
+        &self,
+        messages: &[Value],
+        with_format: bool,
+        context: &RequestControl,
+    ) -> Result<String, AiError> {
+        let model = self.resolve_model(context)?;
         // Hard cap: reasoning models spend hundreds of tokens on thinking
         // before the JSON answer, but occasionally run away into thousands
         // (observed: 9045 tokens / 105s). 2048 lets reasoning finish while
@@ -367,7 +466,7 @@ impl AiClient {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req.send()?;
+        let resp = req.timeout(context.remaining()?).send()?;
 
         let status = resp.status();
         let text = resp.text()?;
@@ -394,42 +493,57 @@ impl AiClient {
         &self,
         session: &Session,
         user_message: &str,
+        context: &RequestControl,
         parse: impl Fn(&str) -> Result<T, AiError>,
     ) -> Result<T, AiError> {
         let mut messages = session.messages().to_vec();
         messages.push(json!({"role": "user", "content": user_message}));
 
-        let raw = self.chat_with_fallback(&messages)?;
+        let raw = self.chat_with_fallback(&messages, context)?;
         if let Ok(parsed) = parse(&raw) {
             return Ok(parsed);
         }
 
         // Repair: hand the model its failed reply and ask again.
+        context.check()?;
         let mut repair = messages.clone();
         repair.push(json!({"role": "assistant", "content": raw}));
         repair.push(json!({
             "role": "user",
             "content": "Your previous reply was rejected — it was not valid JSON or its move was not among the legal moves. Reply with ONLY the JSON object, choosing a move from the legal moves list.",
         }));
-        let raw = self.chat_with_fallback(&repair)?;
+        let raw = self.chat_with_fallback(&repair, context)?;
         parse(&raw)
     }
 
     /// One attempt with response_format, falling back to no format when the
     /// server rejects it, and retrying once after a short backoff on
     /// transient transport errors (e.g. a cancelled/truncated body).
-    fn chat_with_fallback(&self, messages: &[Value]) -> Result<String, AiError> {
-        match self.chat_once(messages, true) {
-            Ok(raw) => Ok(raw),
-            Err(AiError::Api(m)) if m.contains("response_format") || m.contains("json_object") => {
-                self.chat_once(messages, false)
-            }
-            Err(e) if is_retryable(&e) => {
-                std::thread::sleep(Duration::from_millis(400));
-                self.chat_once(messages, true)
-            }
-            Err(e) => Err(e),
+    fn chat_with_fallback(
+        &self,
+        messages: &[Value],
+        context: &RequestControl,
+    ) -> Result<String, AiError> {
+        run_with_fallback(context, |with_format| {
+            self.chat_once(messages, with_format, context)
+        })
+    }
+}
+
+fn run_with_fallback(
+    control: &RequestControl,
+    mut attempt: impl FnMut(bool) -> Result<String, AiError>,
+) -> Result<String, AiError> {
+    match control.run(|| attempt(true)) {
+        Ok(raw) => Ok(raw),
+        Err(AiError::Api(m)) if m.contains("response_format") || m.contains("json_object") => {
+            control.run(|| attempt(false))
         }
+        Err(e) if is_retryable(&e) => {
+            control.sleep(Duration::from_millis(400))?;
+            control.run(|| attempt(true))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -608,6 +722,54 @@ mod tests {
     fn validate_move_reply_rejects_short_move() {
         let legal = vec!["e2e4".to_string()];
         assert!(validate_move_reply("{\"move\":\"bb5\"}", &legal).is_err());
+    }
+
+    #[test]
+    fn cancellation_prevents_transport_retry() {
+        let control = RequestControl::new();
+        let mut attempts = 0;
+
+        let result = run_with_fallback(&control, |_| {
+            attempts += 1;
+            control.cancel();
+            Err(AiError::Http {
+                kind: HttpErrorKind::Connect,
+                detail: None,
+                retryable: true,
+            })
+        });
+
+        assert!(matches!(result, Err(AiError::Cancelled)));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn cancellation_prevents_response_format_fallback() {
+        let control = RequestControl::new();
+        let mut attempts = 0;
+
+        let result = run_with_fallback(&control, |_| {
+            attempts += 1;
+            control.cancel();
+            Err(AiError::Api("response_format is not supported".to_string()))
+        });
+
+        assert!(matches!(result, Err(AiError::Cancelled)));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn expired_operation_deadline_prevents_network_attempts() {
+        let control = RequestControl::with_deadline(Instant::now());
+        let mut attempts = 0;
+
+        let result = run_with_fallback(&control, |_| {
+            attempts += 1;
+            Ok("unused".to_string())
+        });
+
+        assert!(matches!(result, Err(AiError::DeadlineExceeded)));
+        assert_eq!(attempts, 0);
     }
 
     #[test]

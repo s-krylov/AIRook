@@ -126,6 +126,8 @@ errors:
   encode_captures: "no se pudieron serializar las piezas capturadas: %{detail}"
   saved_game_not_found: "no se encontró la partida guardada %{id}"
   db_worker_start: "no se pudo iniciar el subproceso de la base de datos: %{detail}"
+  ai_cancelled: "solicitud de IA cancelada"
+  ai_worker_start_failed: "no se pudo iniciar el subproceso de IA: %{detail}"
   ai_worker_stopped: "el subproceso de IA se detuvo inesperadamente"
   db_worker_stopped: "el subproceso de la base de datos se detuvo"
   config_crypto: "error de cifrado: %{detail}"

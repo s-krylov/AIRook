@@ -540,8 +540,8 @@ mod tests {
         match next_event(&mut worker) {
             DbEvent::SettingsSaved { request_id, config } => {
                 assert_eq!(request_id, settings_id);
-                assert_eq!(config.api_key.as_deref(), Some("sk-test"));
-                assert_eq!(config.language.as_deref(), Some("ru"));
+                assert_eq!(config.network.api_key.as_deref(), Some("sk-test"));
+                assert_eq!(config.network.language.as_deref(), Some("ru"));
             }
             event => panic!("unexpected event: {event:?}"),
         }

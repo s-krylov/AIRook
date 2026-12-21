@@ -21,7 +21,9 @@ fn main() -> eframe::Result<()> {
         .map(|services| services.config.clone())
         .unwrap_or_default();
     // Apply the saved (or system) locale before any UI text is produced.
-    i18n::apply(i18n::Language::from_code(config.language.as_deref()));
+    i18n::apply(i18n::Language::from_code(
+        config.network.language.as_deref(),
+    ));
     let title = rust_i18n::t!("app.title").to_string();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
         .expect("embedded application icon must be a valid PNG");

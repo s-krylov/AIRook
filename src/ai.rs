@@ -1,4 +1,4 @@
-use crate::config::ConfigSnapshot;
+use crate::config::NetworkConfig;
 use crate::game::Difficulty;
 use chess::Color;
 use rust_i18n::t;
@@ -206,7 +206,7 @@ impl AiClient {
     /// - `api_key` unset → local LLM at `base_url` (default
     ///   `http://localhost:11434/v1`, the Ollama convention), no auth header,
     ///   model auto-discovered from `/v1/models`.
-    pub fn from_config(cfg: &ConfigSnapshot) -> Result<Self, AiError> {
+    pub fn from_network_config(cfg: &NetworkConfig) -> Result<Self, AiError> {
         let api_key = cfg.api_key.clone().filter(|k| !k.trim().is_empty());
         let base_url = cfg
             .base_url

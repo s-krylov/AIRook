@@ -8,10 +8,29 @@ use rust_i18n::t;
 
 impl ChessApp {
     pub(super) fn open_settings(&mut self) {
-        self.settings_key = self.services.config.api_key.clone().unwrap_or_default();
-        self.settings_base_url = self.services.config.base_url.clone().unwrap_or_default();
-        self.settings_model = self.services.config.model.clone().unwrap_or_default();
-        self.settings_language = Language::from_code(self.services.config.language.as_deref());
+        self.settings_key = self
+            .services
+            .config
+            .network
+            .api_key
+            .clone()
+            .unwrap_or_default();
+        self.settings_base_url = self
+            .services
+            .config
+            .network
+            .base_url
+            .clone()
+            .unwrap_or_default();
+        self.settings_model = self
+            .services
+            .config
+            .network
+            .model
+            .clone()
+            .unwrap_or_default();
+        self.settings_language =
+            Language::from_code(self.services.config.network.language.as_deref());
         self.settings_error = None;
         self.settings_open = true;
     }
@@ -126,7 +145,8 @@ impl ChessApp {
                     if ghost_button(
                         ui,
                         &t!("settings.clear_key"),
-                        self.services.config.api_key.is_some() && self.pending_clear_key.is_none(),
+                        self.services.config.network.api_key.is_some()
+                            && self.pending_clear_key.is_none(),
                         130.0,
                     ) {
                         self.clear_settings_key();

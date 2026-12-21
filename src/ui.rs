@@ -9,7 +9,7 @@ pub use startup_error::StartupErrorApp;
 use crate::ai::AiError;
 use crate::ai_worker::{AiOutcome, AiWorker};
 use crate::app::AppServices;
-use crate::config::ConfigSnapshot;
+use crate::config::NetworkConfig;
 use crate::db_worker::{DbEvent, DbOperation};
 use crate::error::DbError;
 use crate::game::{Difficulty, Game, GameError, GameResult};
@@ -175,7 +175,7 @@ pub struct ChessApp {
 impl ChessApp {
     pub fn new(services: AppServices) -> Self {
         let config = services.config.clone();
-        let language = Language::from_code(config.language.as_deref());
+        let language = Language::from_code(config.network.language.as_deref());
         crate::i18n::apply(language);
         let backend_text = services.ai_client.describe();
         ChessApp {
@@ -495,8 +495,8 @@ impl ChessApp {
         }
     }
 
-    fn apply_config(&mut self, config: ConfigSnapshot) {
-        match self.services.update_config(config) {
+    fn apply_network_config(&mut self, config: NetworkConfig) {
+        match self.services.update_network_config(config) {
             Ok(()) => self.backend_text = self.services.ai_client.describe(),
             Err(error) => self.set_error(AppError::AiClient(error)),
         }
@@ -582,9 +582,9 @@ impl ChessApp {
                         continue;
                     }
                     self.pending_settings = None;
-                    let language = Language::from_code(config.language.as_deref());
+                    let language = Language::from_code(config.network.language.as_deref());
                     crate::i18n::apply(language);
-                    self.apply_config(config);
+                    self.apply_network_config(config.network);
                     self.settings_language = language;
                     self.settings_open = false;
                     self.settings_error = None;
@@ -628,7 +628,7 @@ impl ChessApp {
                         continue;
                     }
                     self.pending_clear_key = None;
-                    self.apply_config(config);
+                    self.apply_network_config(config.network);
                     self.settings_key.clear();
                     self.settings_error = None;
                     self.status = StatusMsg::KeyRemoved;
@@ -781,7 +781,7 @@ impl ChessApp {
         let Some(session) = self.game_session.as_ref() else {
             return;
         };
-        let language = Language::from_code(self.services.config.language.as_deref());
+        let language = Language::from_code(self.services.config.network.language.as_deref());
         if self
             .worker
             .request_hint(&self.services.ai_client, session, language)
@@ -1059,7 +1059,7 @@ mod tests {
     fn test_app(name: &str) -> (ChessApp, TestDatabase) {
         let db = TestDatabase::new(name);
         let (db_worker, config) = DbWorker::start_in_memory(&db).unwrap();
-        let ai_client = AiClient::from_config(&config).unwrap();
+        let ai_client = AiClient::from_network_config(&config.network).unwrap();
         let app = ChessApp::new(AppServices {
             config,
             db: db_worker,
@@ -1159,7 +1159,7 @@ mod tests {
         let (db, config) = DbWorker::start_in_memory(&db).unwrap();
         assert_eq!(config.difficulty, Difficulty::Expert);
         assert_eq!(config.human_color, Color::Black);
-        let ai_client = AiClient::from_config(&config).unwrap();
+        let ai_client = AiClient::from_network_config(&config.network).unwrap();
         let app = ChessApp::new(AppServices {
             config,
             db,
@@ -1167,6 +1167,39 @@ mod tests {
         });
         assert_eq!(app.services.config.difficulty, Difficulty::Expert);
         assert_eq!(app.services.config.human_color, Color::Black);
+        drop(app);
+    }
+
+    #[test]
+    fn network_config_response_preserves_newer_local_preferences() {
+        let (mut app, _db) = test_app("network-config-preferences");
+        app.services.config.difficulty = Difficulty::Expert;
+        app.services.config.human_color = Color::Black;
+        app.services.config.autosave_enabled = false;
+
+        app.apply_network_config(NetworkConfig {
+            api_key: Some("sk-new".to_string()),
+            base_url: Some("https://example.test/v1".to_string()),
+            model: Some("new-model".to_string()),
+            language: Some("ru".to_string()),
+        });
+
+        assert_eq!(
+            app.services.config.network.api_key.as_deref(),
+            Some("sk-new")
+        );
+        assert_eq!(
+            app.services.config.network.base_url.as_deref(),
+            Some("https://example.test/v1")
+        );
+        assert_eq!(
+            app.services.config.network.model.as_deref(),
+            Some("new-model")
+        );
+        assert_eq!(app.services.config.network.language.as_deref(), Some("ru"));
+        assert_eq!(app.services.config.difficulty, Difficulty::Expert);
+        assert_eq!(app.services.config.human_color, Color::Black);
+        assert!(!app.services.config.autosave_enabled);
         drop(app);
     }
 

@@ -9,13 +9,19 @@ use chess::Color;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfigSnapshot {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkConfig {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    // TODO: NetworkConfig -> LlmConfig, language moves to ConfigSnapshot
     /// Language code ("system", "ru", "en", …); `None` means system locale.
     pub language: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigSnapshot {
+    pub network: NetworkConfig,
     pub autosave_enabled: bool,
     pub difficulty: Difficulty,
     pub human_color: Color,
@@ -24,10 +30,7 @@ pub struct ConfigSnapshot {
 impl Default for ConfigSnapshot {
     fn default() -> Self {
         Self {
-            api_key: None,
-            base_url: None,
-            model: None,
-            language: None,
+            network: NetworkConfig::default(),
             autosave_enabled: true,
             difficulty: Difficulty::Intermediate,
             human_color: Color::White,
@@ -250,10 +253,12 @@ impl ConfigStore {
         let human_color = PlayerColor::try_from(human_color.as_str())?;
 
         Ok(ConfigSnapshot {
-            api_key,
-            base_url,
-            model,
-            language,
+            network: NetworkConfig {
+                api_key,
+                base_url,
+                model,
+                language,
+            },
             autosave_enabled,
             difficulty,
             human_color: *human_color,
@@ -385,10 +390,13 @@ mod tests {
             )
             .unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.api_key.as_deref(), Some("sk-test-key"));
-        assert_eq!(cfg.base_url.as_deref(), Some("https://api.openai.com/v1"));
-        assert_eq!(cfg.model.as_deref(), Some("gpt-4o-mini"));
-        assert_eq!(cfg.language, None);
+        assert_eq!(cfg.network.api_key.as_deref(), Some("sk-test-key"));
+        assert_eq!(
+            cfg.network.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(cfg.network.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(cfg.network.language, None);
     }
 
     #[test]
@@ -399,13 +407,13 @@ mod tests {
             .save(&store.database, None, None, None, Some("de"))
             .unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.language.as_deref(), Some("de"));
+        assert_eq!(cfg.network.language.as_deref(), Some("de"));
         store
             .store
             .save(&store.database, None, None, None, Some("system"))
             .unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.language.as_deref(), Some("system"));
+        assert_eq!(cfg.network.language.as_deref(), Some("system"));
     }
 
     #[test]
@@ -435,8 +443,11 @@ mod tests {
             let database = db.open().unwrap();
             let store = ConfigStore::new(&database).unwrap();
             let cfg = store.load(&database).unwrap();
-            assert_eq!(cfg.base_url.as_deref(), Some("http://localhost:11434/v1"));
-            assert_eq!(cfg.language, None);
+            assert_eq!(
+                cfg.network.base_url.as_deref(),
+                Some("http://localhost:11434/v1")
+            );
+            assert_eq!(cfg.network.language, None);
             store
                 .save(
                     &database,
@@ -447,7 +458,7 @@ mod tests {
                 )
                 .unwrap();
             let cfg = store.load(&database).unwrap();
-            assert_eq!(cfg.language.as_deref(), Some("fr"));
+            assert_eq!(cfg.network.language.as_deref(), Some("fr"));
         }
     }
 
@@ -508,7 +519,7 @@ mod tests {
         let config = store.store.load(&store.database).unwrap();
         assert!(!config.autosave_enabled);
         assert_eq!(
-            config.base_url.as_deref(),
+            config.network.base_url.as_deref(),
             Some("http://localhost:11434/v1")
         );
         store.store.set_autosave(&store.database, true).unwrap();
@@ -538,7 +549,7 @@ mod tests {
         assert_eq!(config.difficulty, Difficulty::Expert);
         assert_eq!(config.human_color, Color::Black);
         assert!(!config.autosave_enabled);
-        assert_eq!(config.language.as_deref(), Some("ru"));
+        assert_eq!(config.network.language.as_deref(), Some("ru"));
     }
 
     #[test]
@@ -596,9 +607,12 @@ mod tests {
             )
             .unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.api_key, None);
-        assert_eq!(cfg.base_url.as_deref(), Some("http://localhost:11434/v1"));
-        assert_eq!(cfg.model.as_deref(), Some("qwen2.5"));
+        assert_eq!(cfg.network.api_key, None);
+        assert_eq!(
+            cfg.network.base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(cfg.network.model.as_deref(), Some("qwen2.5"));
     }
 
     #[test]
@@ -616,9 +630,12 @@ mod tests {
             .unwrap();
         store.store.clear_key(&store.database).unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.api_key, None);
-        assert_eq!(cfg.base_url.as_deref(), Some("https://api.openai.com/v1"));
-        assert_eq!(cfg.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(cfg.network.api_key, None);
+        assert_eq!(
+            cfg.network.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(cfg.network.model.as_deref(), Some("gpt-4o-mini"));
     }
 
     #[test]
@@ -633,7 +650,7 @@ mod tests {
             .save(&store.database, None, None, None, None)
             .unwrap();
         let cfg = store.store.load(&store.database).unwrap();
-        assert_eq!(cfg.api_key, None);
+        assert_eq!(cfg.network.api_key, None);
     }
 
     #[test]
@@ -656,8 +673,11 @@ mod tests {
             let database = db.open().unwrap();
             let store = ConfigStore::new(&database).unwrap();
             let cfg = store.load(&database).unwrap();
-            assert_eq!(cfg.api_key.as_deref(), Some("sk-secret"));
-            assert_eq!(cfg.base_url.as_deref(), Some("https://api.openai.com/v1"));
+            assert_eq!(cfg.network.api_key.as_deref(), Some("sk-secret"));
+            assert_eq!(
+                cfg.network.base_url.as_deref(),
+                Some("https://api.openai.com/v1")
+            );
         }
     }
 

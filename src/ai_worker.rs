@@ -1,4 +1,5 @@
 use crate::ai::{AiClient, AiError, HintRequest, RequestControl, Session};
+use crate::game::Difficulty;
 use crate::game_session::GameSession;
 use crate::i18n::Language;
 use std::sync::mpsc;
@@ -56,6 +57,17 @@ struct ActiveRequest {
     join: JoinHandle<()>,
 }
 
+fn prepare_client(
+    client: &mut AiClient,
+    difficulty: Difficulty,
+    context: &RequestControl,
+) -> Result<(), AiError> {
+    if !client.model_capabilities_initialized() {
+        client.ensure_model_capabilities(difficulty, context)?;
+    }
+    Ok(())
+}
+
 fn completed_outcome(
     kind: RequestKind,
     request_id: u64,
@@ -89,7 +101,7 @@ pub struct AiWorker {
 impl AiWorker {
     pub fn request_move(
         &mut self,
-        client: &AiClient,
+        client: &mut AiClient,
         session: &GameSession,
     ) -> Result<bool, AiError> {
         if self.active.is_some() || !session.can_request_ai_move() {
@@ -101,7 +113,7 @@ impl AiWorker {
 
     pub fn request_hint(
         &mut self,
-        client: &AiClient,
+        client: &mut AiClient,
         session: &GameSession,
         language: Language,
     ) -> Result<bool, AiError> {
@@ -115,7 +127,7 @@ impl AiWorker {
     fn start(
         &mut self,
         kind: RequestKind,
-        client: &AiClient,
+        client: &mut AiClient,
         session: &GameSession,
         language: Language,
     ) -> Result<(), AiError> {
@@ -123,13 +135,14 @@ impl AiWorker {
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let request_id = self.next_request_id;
         let generation = session.generation;
+        let difficulty = session.game.difficulty;
+        let control = RequestControl::new();
+        prepare_client(client, difficulty, &control)?;
         let client = client.clone();
         let mut ai_session = session.ai_session.clone();
         let fen = session.game.fen();
         let legal_moves = session.game.legal_moves_uci();
-        let difficulty = session.game.difficulty;
         let human_color = session.game.human_color;
-        let control = RequestControl::new();
         let thread_control = control.clone();
         let (sender, receiver) = mpsc::channel();
 
@@ -251,6 +264,8 @@ impl Drop for AiWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::test_support::mock_chat_response;
+    use crate::config::NetworkConfig;
 
     fn active_request(
         id: u64,
@@ -268,6 +283,23 @@ mod tests {
             },
             control,
         )
+    }
+
+    #[test]
+    fn first_request_initializes_model_capabilities() {
+        let (base_url, server) = mock_chat_response("200 OK", "{}");
+        let mut client = AiClient::from_network_config(&NetworkConfig {
+            base_url: Some(base_url),
+            model: Some("test-model".to_string()),
+            ..NetworkConfig::default()
+        })
+        .unwrap();
+        assert!(!client.model_capabilities_initialized());
+
+        prepare_client(&mut client, Difficulty::Expert, &RequestControl::new()).unwrap();
+
+        assert!(client.model_capabilities_initialized());
+        server.join().unwrap();
     }
 
     #[test]

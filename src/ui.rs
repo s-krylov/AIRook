@@ -6,7 +6,7 @@ mod theme;
 
 pub use startup_error::StartupErrorApp;
 
-use crate::ai::AiError;
+use crate::ai::{AiError, RequestControl};
 use crate::ai_worker::{AiOutcome, AiWorker};
 use crate::app::AppServices;
 use crate::config::NetworkConfig;
@@ -401,6 +401,15 @@ impl ChessApp {
             }
         };
         let should_spawn_ai = session.can_request_ai_move();
+        if self.services.config.difficulty != session.game.difficulty
+            && let Err(error) = self
+                .services
+                .ai_client
+                .ensure_model_capabilities(session.game.difficulty, &RequestControl::new())
+        {
+            self.set_error(AppError::AiClient(error));
+            return;
+        }
         self.services.config.difficulty = session.game.difficulty;
         self.services.config.human_color = session.game.human_color;
 
@@ -446,6 +455,14 @@ impl ChessApp {
 
     fn set_difficulty(&mut self, difficulty: Difficulty) {
         if self.services.config.difficulty == difficulty {
+            return;
+        }
+        if let Err(error) = self
+            .services
+            .ai_client
+            .ensure_model_capabilities(difficulty, &RequestControl::new())
+        {
+            self.set_error(AppError::AiClient(error));
             return;
         }
         self.services.config.difficulty = difficulty;
@@ -615,6 +632,14 @@ impl ChessApp {
                         continue;
                     }
                     self.pending_preferences = None;
+                    if self.services.config.difficulty != difficulty
+                        && let Err(error) = self
+                            .services
+                            .ai_client
+                            .ensure_model_capabilities(difficulty, &RequestControl::new())
+                    {
+                        self.set_error(AppError::AiClient(error));
+                    }
                     self.services.config.difficulty = difficulty;
                     self.services.config.human_color = human_color;
                     if let Some(session) = self.game_session.as_mut() {
@@ -771,7 +796,10 @@ impl ChessApp {
         let Some(session) = self.game_session.as_ref() else {
             return;
         };
-        match self.worker.request_move(&self.services.ai_client, session) {
+        match self
+            .worker
+            .request_move(&mut self.services.ai_client, session)
+        {
             Ok(true) => {
                 self.error = None;
                 self.status = StatusMsg::AiThinking;
@@ -788,7 +816,7 @@ impl ChessApp {
         let language = Language::from_code(self.services.config.network.language.as_deref());
         match self
             .worker
-            .request_hint(&self.services.ai_client, session, language)
+            .request_hint(&mut self.services.ai_client, session, language)
         {
             Ok(true) => {
                 self.error = None;
@@ -1058,6 +1086,7 @@ impl eframe::App for ChessApp {
 mod tests {
     use super::*;
     use crate::ai::AiClient;
+    use crate::ai::test_support::mock_chat_response;
     use crate::database::TestDatabase;
     use crate::db_worker::DbWorker;
     use crate::storage::GameStore;
@@ -1074,6 +1103,17 @@ mod tests {
             ai_client,
         });
         (app, db)
+    }
+
+    fn mock_capability_probe(app: &mut ChessApp) -> std::thread::JoinHandle<String> {
+        let (base_url, server) = mock_chat_response("200 OK", "{}");
+        app.services.ai_client = AiClient::from_network_config(&NetworkConfig {
+            base_url: Some(base_url),
+            model: Some("test-model".to_string()),
+            ..NetworkConfig::default()
+        })
+        .unwrap();
+        server
     }
 
     fn install_test_game(app: &mut ChessApp) {
@@ -1148,9 +1188,13 @@ mod tests {
     fn game_preferences_are_saved_and_restored_on_startup() {
         let (mut app, db) = test_app("game-preferences");
         install_test_game(&mut app);
+        let beginner_probe = mock_capability_probe(&mut app);
         app.set_difficulty(Difficulty::Beginner);
+        beginner_probe.join().unwrap();
         app.set_human_color(Color::Black);
+        let expert_probe = mock_capability_probe(&mut app);
         app.set_difficulty(Difficulty::Expert);
+        expert_probe.join().unwrap();
         assert_eq!(app.services.config.difficulty, Difficulty::Expert);
         assert_eq!(app.services.config.human_color, Color::Black);
         let session = app.game_session.as_ref().unwrap();

@@ -39,7 +39,17 @@ impl Difficulty {
                 "intermediate club player (~1400-1600 ELO): balanced tactics and position"
             }
             Difficulty::Expert => {
-                "strong player (~2000+ ELO): deep tactics and precise calculation"
+                "strong player (~2000+ ELO). Analyze silently before answering. First identify \
+                 the opponent's immediate threats. Then generate promising legal candidates, \
+                 prioritizing checks, captures, forcing threats, and necessary defenses; compare \
+                 at least three candidates when available. For every candidate, calculate each \
+                 considered combination 3-4 full moves ahead (6-8 plies), including the strongest \
+                 replies by both sides. Continue forcing variations until the position is quiet, \
+                 always considering the opponent's strongest reply. \
+                 Evaluate material, king safety, and tactical weaknesses after each line. Before \
+                 choosing, perform a final blunder check: the move must not hang material, allow \
+                 a forced mate, or miss a stronger forcing continuation. Choose the objectively \
+                 strongest move, not merely a plausible one"
             }
         }
     }

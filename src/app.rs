@@ -1,4 +1,4 @@
-use crate::ai::{AiClient, AiError};
+use crate::ai::{AiClient, AiError, RequestControl};
 use crate::config::{ConfigSnapshot, NetworkConfig};
 use crate::db_worker::DbWorker;
 use crate::error::DbError;
@@ -42,7 +42,8 @@ pub struct AppServices {
 impl AppServices {
     pub fn new() -> Result<Self, AppServicesError> {
         let (db, config) = DbWorker::start()?;
-        let ai_client = AiClient::from_network_config(&config.network)?;
+        let mut ai_client = AiClient::from_network_config(&config.network)?;
+        ai_client.ensure_model(&RequestControl::new())?;
         Ok(Self {
             config,
             db,
@@ -51,7 +52,9 @@ impl AppServices {
     }
 
     pub fn update_network_config(&mut self, config: NetworkConfig) -> Result<(), AiError> {
-        self.ai_client = AiClient::from_network_config(&config)?;
+        let mut ai_client = AiClient::from_network_config(&config)?;
+        ai_client.ensure_model(&RequestControl::new())?;
+        self.ai_client = ai_client;
         self.config.network = config;
         Ok(())
     }

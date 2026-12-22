@@ -4,8 +4,8 @@ use chess::Color;
 use rust_i18n::t;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -190,6 +190,33 @@ impl Default for Session {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ModelCapabilities {
+    temperature: f32,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+}
+
+impl ModelCapabilities {
+    fn for_difficulty(difficulty: Difficulty, high_reasoning_supported: bool) -> Self {
+        Self {
+            reasoning_effort: (difficulty == Difficulty::Expert && high_reasoning_supported)
+                .then(|| "high".to_string()),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self {
+            temperature: 0.3,
+            max_tokens: 2048,
+            reasoning_effort: None,
+        }
+    }
+}
+
 const AI_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -273,7 +300,7 @@ pub struct AiClient {
     api_key: Option<String>,
     base_url: String,
     model: Option<String>,
-    resolved_model: Arc<OnceLock<String>>,
+    model_capabilities: Option<ModelCapabilities>,
     client: reqwest::blocking::Client,
 }
 
@@ -329,20 +356,17 @@ impl AiClient {
             api_key,
             base_url,
             model,
-            resolved_model: Arc::new(OnceLock::new()),
+            model_capabilities: None,
             client,
         })
     }
 
-    /// Resolve the model name: explicit env/default wins, otherwise ask the
-    /// local server for the first available model.
-    fn resolve_model(&self, context: &RequestControl) -> Result<String, AiError> {
+    /// Resolve the model when the network configuration changes. An explicit
+    /// model wins; otherwise ask the local server for the first available one.
+    pub fn ensure_model(&mut self, context: &RequestControl) -> Result<(), AiError> {
         context.check()?;
-        if let Some(m) = &self.model {
-            return Ok(m.clone());
-        }
-        if let Some(model) = self.resolved_model.get() {
-            return Ok(model.clone());
+        if self.model.is_some() {
+            return Ok(());
         }
         let url = format!("{}/models", self.base_url);
         let resp = self.client.get(&url).timeout(context.remaining()?).send()?;
@@ -362,8 +386,66 @@ impl AiClient {
             .as_str()
             .ok_or_else(|| AiError::ModelsEmpty { url: url.clone() })?
             .to_string();
-        let _ = self.resolved_model.set(id.clone());
-        Ok(id)
+        self.model = Some(id);
+        Ok(())
+    }
+
+    /// Rebuild derived model settings when the difficulty changes. The worker
+    /// also calls this once before the first request for an uninitialized client.
+    pub fn ensure_model_capabilities(
+        &mut self,
+        difficulty: Difficulty,
+        context: &RequestControl,
+    ) -> Result<(), AiError> {
+        self.model_capabilities = None;
+        let high_reasoning_supported = self.probe_high_reasoning(context)?;
+        self.model_capabilities = Some(ModelCapabilities::for_difficulty(
+            difficulty,
+            high_reasoning_supported,
+        ));
+        Ok(())
+    }
+
+    fn probe_high_reasoning(&self, context: &RequestControl) -> Result<bool, AiError> {
+        let model = self
+            .model
+            .as_deref()
+            .expect("model is ensured before model capabilities");
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 16,
+            "reasoning_effort": "high",
+        });
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut request = self.client.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.timeout(context.remaining()?).send()?;
+        let status = response.status();
+        let text = response.text()?;
+        if status.is_success() {
+            return Ok(true);
+        }
+        let message = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| value["error"]["message"].as_str().map(str::to_string))
+            .unwrap_or(text);
+        if is_reasoning_effort_unsupported(&message) {
+            return Ok(false);
+        }
+        Err(AiError::Api(format!("{status}: {message}")))
+    }
+
+    pub(crate) fn model_capabilities_initialized(&self) -> bool {
+        self.model_capabilities.is_some()
+    }
+
+    fn current_model_capabilities(&self) -> &ModelCapabilities {
+        self.model_capabilities
+            .as_ref()
+            .expect("model capabilities are ensured before a chat request")
     }
 
     /// Ask the model for the AI's move in the current position.
@@ -447,7 +529,11 @@ impl AiClient {
         with_format: bool,
         context: &RequestControl,
     ) -> Result<String, AiError> {
-        let model = self.resolve_model(context)?;
+        let model = self
+            .model
+            .as_deref()
+            .expect("model is ensured when the network configuration changes");
+        let options = self.current_model_capabilities();
         // Hard cap: reasoning models spend hundreds of tokens on thinking
         // before the JSON answer, but occasionally run away into thousands
         // (observed: 9045 tokens / 105s). 2048 lets reasoning finish while
@@ -455,9 +541,12 @@ impl AiClient {
         let mut body = json!({
             "model": model,
             "messages": messages,
-            "temperature": 0.3,
-            "max_tokens": 2048,
+            "temperature": options.temperature,
+            "max_tokens": options.max_tokens,
         });
+        if let Some(effort) = options.reasoning_effort.as_deref() {
+            body["reasoning_effort"] = json!(effort);
+        }
         if with_format {
             body["response_format"] = json!({"type": "json_object"});
         }
@@ -486,10 +575,10 @@ impl AiClient {
     }
 
     /// Full chat flow: send the current session prefix + a new user message,
-    /// validate the reply, and retry once on transport failures or on a
-    /// server that rejects `response_format`. If the reply parses but does
-    /// not pass validation, one repair round-trip is issued with the model's
-    /// own failed reply as context.
+    /// validate the reply, retry once on transport failures, and fall back when
+    /// the server rejects `response_format`. If the reply parses but does not
+    /// pass validation, one repair round-trip is issued with the model's own
+    /// failed reply as context.
     fn complete<T>(
         &self,
         session: &Session,
@@ -517,35 +606,50 @@ impl AiClient {
         parse(&raw)
     }
 
-    /// One attempt with response_format, falling back to no format when the
-    /// server rejects it, and retrying once after a short backoff on
-    /// transient transport errors (e.g. a cancelled/truncated body).
+    /// Start with `response_format`, dropping it if the server rejects it.
+    /// Retry transient transport errors once after a short backoff (e.g. a
+    /// cancelled/truncated body).
     fn chat_with_fallback(
         &self,
         messages: &[Value],
         context: &RequestControl,
     ) -> Result<String, AiError> {
-        run_with_fallback(context, |with_format| {
+        self.run_with_fallback(context, |with_format| {
             self.chat_once(messages, with_format, context)
         })
     }
+
+    fn run_with_fallback(
+        &self,
+        control: &RequestControl,
+        mut attempt: impl FnMut(bool) -> Result<String, AiError>,
+    ) -> Result<String, AiError> {
+        let mut with_format = true;
+        let mut retried_transport = false;
+
+        loop {
+            match control.run(|| attempt(with_format)) {
+                Ok(raw) => return Ok(raw),
+                Err(AiError::Api(message))
+                    if with_format
+                        && (message.contains("response_format")
+                            || message.contains("json_object")) =>
+                {
+                    with_format = false;
+                }
+                Err(error) if is_retryable(&error) && !retried_transport => {
+                    retried_transport = true;
+                    control.sleep(RETRY_BACKOFF)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
-fn run_with_fallback(
-    control: &RequestControl,
-    mut attempt: impl FnMut(bool) -> Result<String, AiError>,
-) -> Result<String, AiError> {
-    match control.run(|| attempt(true)) {
-        Ok(raw) => Ok(raw),
-        Err(AiError::Api(m)) if m.contains("response_format") || m.contains("json_object") => {
-            control.run(|| attempt(false))
-        }
-        Err(e) if is_retryable(&e) => {
-            control.sleep(RETRY_BACKOFF)?;
-            control.run(|| attempt(true))
-        }
-        Err(e) => Err(e),
-    }
+fn is_reasoning_effort_unsupported(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("reasoning_effort") || message.contains("reasoning effort")
 }
 
 fn is_retryable(e: &AiError) -> bool {
@@ -637,8 +741,155 @@ fn validate_move_reply(raw: &str, legal_moves: &[String]) -> Result<AiMoveRespon
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+
+    pub(crate) fn mock_chat_response(status: &str, body: &str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        let join = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 2048];
+            let expected_length = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "client closed an incomplete request");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(headers_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break headers_end + 4 + content_length;
+                }
+            };
+            while request.len() < expected_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "client closed an incomplete request body");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (format!("http://{address}"), join)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::test_support::mock_chat_response;
+
+    fn test_client() -> AiClient {
+        AiClient::from_network_config(&NetworkConfig {
+            model: Some("test-model".to_string()),
+            ..NetworkConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn test_client_with_backend(base_url: String) -> AiClient {
+        AiClient::from_network_config(&NetworkConfig {
+            base_url: Some(base_url),
+            model: Some("test-model".to_string()),
+            ..NetworkConfig::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn model_capabilities_select_options_per_difficulty() {
+        for difficulty in [Difficulty::Beginner, Difficulty::Intermediate] {
+            let options = ModelCapabilities::for_difficulty(difficulty, true);
+            assert_eq!(options.temperature, 0.3);
+            assert_eq!(options.max_tokens, 2048);
+            assert_eq!(options.reasoning_effort, None);
+        }
+
+        let expert = ModelCapabilities::for_difficulty(Difficulty::Expert, true);
+        assert_eq!(expert.temperature, 0.3);
+        assert_eq!(expert.max_tokens, 2048);
+        assert_eq!(expert.reasoning_effort.as_deref(), Some("high"));
+
+        let unsupported = ModelCapabilities::for_difficulty(Difficulty::Expert, false);
+        assert_eq!(unsupported.reasoning_effort, None);
+    }
+
+    #[test]
+    fn ensure_model_capabilities_queries_backend_for_each_difficulty() {
+        for (difficulty, expected) in [
+            (Difficulty::Expert, Some("high")),
+            (Difficulty::Beginner, None),
+            (Difficulty::Intermediate, None),
+            (Difficulty::Expert, Some("high")),
+        ] {
+            let (base_url, server) = mock_chat_response("200 OK", "{}");
+            let mut client = test_client_with_backend(base_url);
+            assert!(!client.model_capabilities_initialized());
+
+            client
+                .ensure_model_capabilities(difficulty, &RequestControl::new())
+                .unwrap();
+
+            assert_eq!(
+                client
+                    .current_model_capabilities()
+                    .reasoning_effort
+                    .as_deref(),
+                expected
+            );
+            let request = server.join().unwrap();
+            assert!(request.contains("\"reasoning_effort\":\"high\""));
+        }
+    }
+
+    #[test]
+    fn ensure_model_capabilities_disables_unsupported_high_reasoning() {
+        let (base_url, server) = mock_chat_response(
+            "400 Bad Request",
+            "{\"error\":{\"message\":\"reasoning_effort is not supported\"}}",
+        );
+        let mut client = test_client_with_backend(base_url);
+
+        client
+            .ensure_model_capabilities(Difficulty::Expert, &RequestControl::new())
+            .unwrap();
+
+        assert_eq!(client.current_model_capabilities().reasoning_effort, None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ensure_model_capabilities_preserves_unrelated_backend_errors() {
+        let (base_url, server) = mock_chat_response(
+            "500 Internal Server Error",
+            "{\"error\":{\"message\":\"backend unavailable\"}}",
+        );
+        let mut client = test_client_with_backend(base_url);
+
+        let result = client.ensure_model_capabilities(Difficulty::Expert, &RequestControl::new());
+
+        assert!(
+            matches!(result, Err(AiError::Api(message)) if message.contains("backend unavailable"))
+        );
+        assert!(!client.model_capabilities_initialized());
+        server.join().unwrap();
+    }
 
     #[test]
     fn extract_content_string() {
@@ -730,7 +981,8 @@ mod tests {
         let control = RequestControl::new();
         let mut attempts = 0;
 
-        let result = run_with_fallback(&control, |_| {
+        let client = test_client();
+        let result = client.run_with_fallback(&control, |_| {
             attempts += 1;
             control.cancel();
             Err(AiError::Http {
@@ -749,7 +1001,8 @@ mod tests {
         let control = RequestControl::new();
         let mut attempts = 0;
 
-        let result = run_with_fallback(&control, |_| {
+        let client = test_client();
+        let result = client.run_with_fallback(&control, |_| {
             attempts += 1;
             control.cancel();
             Err(AiError::Api("response_format is not supported".to_string()))
@@ -760,11 +1013,33 @@ mod tests {
     }
 
     #[test]
+    fn response_format_falls_back_when_unsupported() {
+        let control = RequestControl::new();
+        let client = test_client();
+        let mut attempts = Vec::new();
+
+        let result = client.run_with_fallback(&control, |with_format| {
+            attempts.push(with_format);
+            if attempts.len() == 1 {
+                Err(AiError::Api(
+                    "400 Bad Request: response_format is not supported".to_string(),
+                ))
+            } else {
+                Ok("success".to_string())
+            }
+        });
+
+        assert_eq!(result.unwrap(), "success");
+        assert_eq!(attempts, vec![true, false]);
+    }
+
+    #[test]
     fn expired_operation_deadline_prevents_network_attempts() {
         let control = RequestControl::with_deadline(Instant::now());
         let mut attempts = 0;
 
-        let result = run_with_fallback(&control, |_| {
+        let client = test_client();
+        let result = client.run_with_fallback(&control, |_| {
             attempts += 1;
             Ok("unused".to_string())
         });

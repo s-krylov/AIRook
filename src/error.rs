@@ -101,7 +101,7 @@ impl From<DatabaseError> for ConfigError {
 
 impl From<crate::game::InvalidPlayerColorCode> for ConfigError {
     fn from(error: crate::game::InvalidPlayerColorCode) -> Self {
-        Self::InvalidPlayerColor { value: error.value }
+        Self::InvalidPlayerColor { value: error.0 }
     }
 }
 
@@ -182,7 +182,7 @@ impl From<DatabaseError> for StorageError {
 
 impl From<crate::game::InvalidPlayerColorCode> for StorageError {
     fn from(error: crate::game::InvalidPlayerColorCode) -> Self {
-        Self::InvalidPlayerColor { value: error.value }
+        Self::InvalidPlayerColor { value: error.0 }
     }
 }
 

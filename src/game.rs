@@ -66,9 +66,7 @@ impl TryFrom<&str> for Difficulty {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidPlayerColorCode {
-    pub value: String,
-}
+pub struct InvalidPlayerColorCode(pub String);
 
 /// Validated player color used at persistence boundaries. Deref keeps the
 /// underlying `chess::Color` available without exposing unchecked parsing.
@@ -106,9 +104,7 @@ impl TryFrom<&str> for PlayerColor {
         match code {
             "white" => Ok(Self(Color::White)),
             "black" => Ok(Self(Color::Black)),
-            _ => Err(InvalidPlayerColorCode {
-                value: code.to_string(),
-            }),
+            _ => Err(InvalidPlayerColorCode(code.to_string())),
         }
     }
 }
@@ -125,8 +121,8 @@ pub enum GameError {
     BadUci(String),
     BadFen(String),
     Illegal(String),
-    InvalidAiSession { detail: String },
-    EncodeAiSession { detail: String },
+    InvalidAiSession(String),
+    EncodeAiSession(String),
     WrongTurn,
     GameOver,
 }
@@ -143,10 +139,10 @@ impl std::fmt::Display for GameError {
             GameError::Illegal(detail) => {
                 t!("errors.game_illegal", detail = detail.clone()).to_string()
             }
-            GameError::InvalidAiSession { detail } => {
+            GameError::InvalidAiSession(detail) => {
                 t!("errors.saved_ai_session", detail = detail.clone()).to_string()
             }
-            GameError::EncodeAiSession { detail } => {
+            GameError::EncodeAiSession(detail) => {
                 t!("errors.encode_ai_session", detail = detail.clone()).to_string()
             }
             GameError::WrongTurn => t!("errors.game_wrong_turn").to_string(),
@@ -190,15 +186,8 @@ pub struct Game {
     pub difficulty: Difficulty,
 }
 
-fn piece_letter(piece: Piece) -> char {
-    match piece {
-        Piece::Queen => 'Q',
-        Piece::Rook => 'R',
-        Piece::Bishop => 'B',
-        Piece::Knight => 'N',
-        Piece::King => 'K',
-        Piece::Pawn => 'P',
-    }
+pub(crate) fn piece_code(piece: Piece) -> String {
+    format!("{piece}").to_ascii_uppercase()
 }
 
 fn board_pieces_of(board: &Board, piece: Piece, color: Color) -> usize {
@@ -386,7 +375,7 @@ impl Game {
         let is_pawn = piece == Piece::Pawn;
         let mut san = String::new();
         if !is_pawn {
-            san.push(piece_letter(piece));
+            san.push_str(&piece_code(piece));
         }
 
         // SAN disambiguation: prefer file, then rank, then both when neither
@@ -431,7 +420,7 @@ impl Game {
 
         if let Some(promo) = mv.get_promotion() {
             san.push('=');
-            san.push(piece_letter(promo));
+            san.push_str(&piece_code(promo));
         }
 
         let after = board.make_move_new(*mv);

@@ -1,6 +1,6 @@
 use crate::database::Database;
 pub use crate::error::StorageError;
-use crate::game::{Difficulty, MoveRecord, PlayerColor};
+use crate::game::{Difficulty, MoveRecord, PlayerColor, piece_code};
 use crate::game_session::GameSnapshot;
 use chess::{Color, Piece, Square};
 use rusqlite::{OptionalExtension, params};
@@ -65,12 +65,12 @@ fn db_error(error: impl std::fmt::Display) -> StorageError {
 
 fn parse_piece(code: &str) -> Result<Piece, StorageError> {
     match code {
-        "q" => Ok(Piece::Queen),
-        "r" => Ok(Piece::Rook),
-        "b" => Ok(Piece::Bishop),
-        "n" => Ok(Piece::Knight),
-        "p" => Ok(Piece::Pawn),
-        "k" => Ok(Piece::King),
+        "Q" => Ok(Piece::Queen),
+        "R" => Ok(Piece::Rook),
+        "B" => Ok(Piece::Bishop),
+        "N" => Ok(Piece::Knight),
+        "P" => Ok(Piece::Pawn),
+        "K" => Ok(Piece::King),
         _ => Err(StorageError::InvalidPiece {
             value: code.to_string(),
         }),
@@ -104,7 +104,7 @@ fn encode_history(history: &[MoveRecord]) -> Result<String, StorageError> {
             uci: record.uci.clone(),
             san: record.san.clone(),
             mover: PlayerColor::from(record.mover).as_str().to_string(),
-            captured: record.captured.map(|piece| format!("{}", piece)),
+            captured: record.captured.map(piece_code),
         })
         .collect();
     serde_json::to_string(&stored).map_err(|error| StorageError::EncodeHistory {
@@ -153,14 +153,14 @@ fn encode_captures(snapshot: &GameSnapshot) -> Result<String, StorageError> {
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|piece| format!("{}", piece))
+            .map(|piece| piece_code(*piece))
             .collect(),
         black: snapshot
             .captured_black
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|piece| format!("{}", piece))
+            .map(|piece| piece_code(*piece))
             .collect(),
     };
     serde_json::to_string(&captures).map_err(|error| StorageError::EncodeCaptures {
@@ -472,11 +472,16 @@ mod tests {
     }
 
     #[test]
-    fn exact_captures_roundtrip() {
+    fn uppercase_piece_codes_roundtrip() {
         let (mut database, _test_db) = test_store("captures");
         let mut snapshot = snapshot();
         snapshot.history[1].captured = Some(Piece::Pawn);
         snapshot.captured_black = Some(vec![Piece::Pawn]);
+
+        let encoded = encode_snapshot(&snapshot).unwrap();
+        assert!(encoded.history_json.contains("\"captured\":\"P\""));
+        assert_eq!(encoded.captures_json, "{\"white\":[],\"black\":[\"P\"]}");
+
         let id = GameStore::save_manual(&mut database, &snapshot, None, "Game").unwrap();
         assert_eq!(GameStore::load(&database, id).unwrap().snapshot, snapshot);
     }

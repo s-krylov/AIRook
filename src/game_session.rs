@@ -72,9 +72,7 @@ impl GameSession {
             .as_deref()
             .map(Session::from_json)
             .transpose()
-            .map_err(|error| GameError::InvalidAiSession {
-                detail: error.to_string(),
-            })?
+            .map_err(|error| GameError::InvalidAiSession(error.to_string()))?
             .unwrap_or_default();
         Ok(Self {
             game,
@@ -96,11 +94,11 @@ impl GameSession {
             difficulty: self.game.difficulty,
             history: self.history.clone(),
             last_move: self.last_move,
-            session_json: Some(self.ai_session.to_json().map_err(|error| {
-                GameError::EncodeAiSession {
-                    detail: error.to_string(),
-                }
-            })?),
+            session_json: Some(
+                self.ai_session
+                    .to_json()
+                    .map_err(|error| GameError::EncodeAiSession(error.to_string()))?,
+            ),
             captured_white: Some(self.captured_white.clone()),
             captured_black: Some(self.captured_black.clone()),
         })
@@ -283,7 +281,7 @@ mod tests {
         };
         assert!(matches!(
             GameSession::restore(snapshot, None, 2),
-            Err(GameError::InvalidAiSession { .. })
+            Err(GameError::InvalidAiSession(_))
         ));
     }
 

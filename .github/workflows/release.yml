@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   build:
@@ -19,7 +20,7 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             kind: linux
           - name: windows-x86_64
             runner: windows-latest
@@ -55,6 +56,14 @@ jobs:
       - name: Build Linux and Windows executable
         if: matrix.kind != 'macos'
         run: cargo build --release --locked
+
+      - name: Verify Linux glibc compatibility
+        if: matrix.kind == 'linux'
+        run: |
+          highest="$(objdump -T target/release/airook | grep -o 'GLIBC_[0-9][0-9.]*' | sort -Vu | tail -n 1)"
+          echo "Highest required glibc symbol: $highest"
+          test -n "$highest"
+          test "$(printf '%s\n' GLIBC_2.35 "$highest" | sort -V | tail -n 1)" = "GLIBC_2.35"
 
       - name: Build macOS application
         if: matrix.kind == 'macos'

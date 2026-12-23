@@ -442,6 +442,10 @@ impl AiClient {
         self.model_capabilities.is_some()
     }
 
+    pub(crate) fn invalidate_model_capabilities(&mut self) {
+        self.model_capabilities = None;
+    }
+
     fn current_model_capabilities(&self) -> &ModelCapabilities {
         self.model_capabilities
             .as_ref()

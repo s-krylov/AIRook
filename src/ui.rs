@@ -6,8 +6,8 @@ mod theme;
 
 pub use startup_error::StartupErrorApp;
 
-use crate::ai::{AiError, RequestControl};
-use crate::ai_worker::{AiOutcome, AiWorker};
+use crate::ai::AiError;
+use crate::ai_worker::{AiOutcome, AiWorker, RequestKind};
 use crate::app::AppServices;
 use crate::config::NetworkConfig;
 use crate::db_worker::{DbEvent, DbOperation};
@@ -178,6 +178,7 @@ impl ChessApp {
         let language = Language::from_code(config.network.language.as_deref());
         crate::i18n::apply(language);
         let backend_text = services.ai_client.describe();
+        let worker = AiWorker::new(services.ai_client.clone());
         ChessApp {
             services,
             backend_text,
@@ -192,7 +193,7 @@ impl ChessApp {
             status: StatusMsg::Initial,
             error: None,
             hint_text: None,
-            worker: AiWorker::default(),
+            worker,
             next_generation: 0,
             anim: None,
             pending_promo: None,
@@ -401,14 +402,9 @@ impl ChessApp {
             }
         };
         let should_spawn_ai = session.can_request_ai_move();
-        if self.services.config.difficulty != session.game.difficulty
-            && let Err(error) = self
-                .services
-                .ai_client
-                .ensure_model_capabilities(session.game.difficulty, &RequestControl::new())
-        {
-            self.set_error(AppError::AiClient(error));
-            return;
+        let capabilities_changed = self.services.config.difficulty != session.game.difficulty;
+        if capabilities_changed {
+            self.worker.invalidate_model_capabilities();
         }
         self.services.config.difficulty = session.game.difficulty;
         self.services.config.human_color = session.game.human_color;
@@ -430,6 +426,8 @@ impl ChessApp {
         self.autosave_current_game();
         if should_spawn_ai {
             self.spawn_ai_move();
+        } else if capabilities_changed {
+            self.spawn_model_capabilities();
         }
     }
 
@@ -457,16 +455,8 @@ impl ChessApp {
         if self.services.config.difficulty == difficulty {
             return;
         }
-        if let Err(error) = self
-            .services
-            .ai_client
-            .ensure_model_capabilities(difficulty, &RequestControl::new())
-        {
-            self.set_error(AppError::AiClient(error));
-            return;
-        }
         self.services.config.difficulty = difficulty;
-        self.preferences_changed();
+        self.preferences_changed(true);
     }
 
     fn set_human_color(&mut self, human_color: Color) {
@@ -474,11 +464,14 @@ impl ChessApp {
             return;
         }
         self.services.config.human_color = human_color;
-        self.preferences_changed();
+        self.preferences_changed(false);
     }
 
-    fn preferences_changed(&mut self) {
+    fn preferences_changed(&mut self, capabilities_changed: bool) {
         self.worker.cancel();
+        if capabilities_changed {
+            self.worker.invalidate_model_capabilities();
+        }
         self.selected = None;
         self.hint_text = None;
         self.pending_promo = None;
@@ -498,6 +491,8 @@ impl ChessApp {
         self.autosave_current_game();
         if should_spawn_ai {
             self.spawn_ai_move();
+        } else if capabilities_changed {
+            self.spawn_model_capabilities();
         }
     }
 
@@ -513,8 +508,12 @@ impl ChessApp {
     }
 
     fn apply_network_config(&mut self, config: NetworkConfig) {
+        self.worker.cancel();
         match self.services.update_network_config(config) {
-            Ok(()) => self.backend_text = self.services.ai_client.describe(),
+            Ok(()) => {
+                self.backend_text = self.services.ai_client.describe();
+                self.worker.update_client(self.services.ai_client.clone());
+            }
             Err(error) => self.set_error(AppError::AiClient(error)),
         }
     }
@@ -632,13 +631,9 @@ impl ChessApp {
                         continue;
                     }
                     self.pending_preferences = None;
-                    if self.services.config.difficulty != difficulty
-                        && let Err(error) = self
-                            .services
-                            .ai_client
-                            .ensure_model_capabilities(difficulty, &RequestControl::new())
-                    {
-                        self.set_error(AppError::AiClient(error));
+                    let capabilities_changed = self.services.config.difficulty != difficulty;
+                    if capabilities_changed {
+                        self.worker.invalidate_model_capabilities();
                     }
                     self.services.config.difficulty = difficulty;
                     self.services.config.human_color = human_color;
@@ -647,6 +642,9 @@ impl ChessApp {
                         session.game.human_color = human_color;
                     }
                     self.clear_storage_error(DbOperation::SavePreferences);
+                    if capabilities_changed {
+                        self.spawn_model_capabilities();
+                    }
                 }
                 DbEvent::KeyCleared { request_id, config } => {
                     if self.pending_clear_key != Some(request_id) {
@@ -792,14 +790,37 @@ impl ChessApp {
         }
     }
 
+    fn spawn_model_capabilities(&mut self) {
+        let difficulty = self.services.config.difficulty;
+        let generation = self
+            .game_session
+            .as_ref()
+            .map_or(self.next_generation, |session| session.generation);
+        match self.worker.request_capabilities(difficulty, generation) {
+            Ok(true) => {
+                self.error = None;
+                self.status = StatusMsg::AiThinking;
+            }
+            Ok(false) => {}
+            Err(error) => self.set_error(AppError::AiClient(error)),
+        }
+    }
+
+    fn restore_status_after_capabilities(&mut self) {
+        self.status = match self.game_session.as_ref() {
+            Some(session) => match session.game.result() {
+                Some(result) => StatusMsg::GameOver(result),
+                None => StatusMsg::YourTurn,
+            },
+            None => StatusMsg::Initial,
+        };
+    }
+
     fn spawn_ai_move(&mut self) {
         let Some(session) = self.game_session.as_ref() else {
             return;
         };
-        match self
-            .worker
-            .request_move(&mut self.services.ai_client, session)
-        {
+        match self.worker.request_move(session) {
             Ok(true) => {
                 self.error = None;
                 self.status = StatusMsg::AiThinking;
@@ -814,10 +835,7 @@ impl ChessApp {
             return;
         };
         let language = Language::from_code(self.services.config.network.language.as_deref());
-        match self
-            .worker
-            .request_hint(&mut self.services.ai_client, session, language)
-        {
+        match self.worker.request_hint(session, language) {
             Ok(true) => {
                 self.error = None;
                 self.status = StatusMsg::AiHintThinking;
@@ -880,20 +898,36 @@ impl ChessApp {
                         }
                     }
                 }
+                AiOutcome::Capabilities { result, .. } => match result {
+                    Ok(()) => self.restore_status_after_capabilities(),
+                    Err(error) => {
+                        self.status = StatusMsg::AiNoResponse;
+                        self.set_error(AppError::AiClient(error));
+                    }
+                },
                 AiOutcome::Stopped {
-                    generation, hint, ..
+                    generation, kind, ..
                 } => {
+                    if kind == RequestKind::Capabilities {
+                        self.status = StatusMsg::AiNoResponse;
+                        self.set_error(AppError::AiClient(AiError::WorkerStopped));
+                        continue;
+                    }
                     if self.game_session.as_ref().map(|session| session.generation)
                         != Some(generation)
                     {
                         continue;
                     }
-                    let error = if hint {
-                        self.status = StatusMsg::HintFailed;
-                        AppError::AiHint(AiError::WorkerStopped)
-                    } else {
-                        self.status = StatusMsg::AiNoResponse;
-                        AppError::AiMove(AiError::WorkerStopped)
+                    let error = match kind {
+                        RequestKind::Move => {
+                            self.status = StatusMsg::AiNoResponse;
+                            AppError::AiMove(AiError::WorkerStopped)
+                        }
+                        RequestKind::Hint => {
+                            self.status = StatusMsg::HintFailed;
+                            AppError::AiHint(AiError::WorkerStopped)
+                        }
+                        RequestKind::Capabilities => unreachable!(),
                     };
                     self.set_error(error);
                 }
@@ -1113,6 +1147,7 @@ mod tests {
             ..NetworkConfig::default()
         })
         .unwrap();
+        app.worker.update_client(app.services.ai_client.clone());
         server
     }
 
@@ -1141,6 +1176,18 @@ mod tests {
                 return;
             }
             assert!(Instant::now() < deadline, "autosave queue timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn drain_ai_until_idle(app: &mut ChessApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.drain_channel(0.0);
+            if !app.worker.is_in_flight() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "AI worker timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1190,11 +1237,21 @@ mod tests {
         install_test_game(&mut app);
         let beginner_probe = mock_capability_probe(&mut app);
         app.set_difficulty(Difficulty::Beginner);
+        assert!(app.worker.is_in_flight());
+        assert!(matches!(app.status, StatusMsg::AiThinking));
         beginner_probe.join().unwrap();
-        app.set_human_color(Color::Black);
+        drain_ai_until_idle(&mut app);
+
         let expert_probe = mock_capability_probe(&mut app);
         app.set_difficulty(Difficulty::Expert);
+        assert!(app.worker.is_in_flight());
+        assert!(matches!(app.status, StatusMsg::AiThinking));
         expert_probe.join().unwrap();
+        drain_ai_until_idle(&mut app);
+
+        app.set_human_color(Color::Black);
+        // This test covers persistence, not the AI move triggered by Black's turn.
+        app.worker.cancel();
         assert_eq!(app.services.config.difficulty, Difficulty::Expert);
         assert_eq!(app.services.config.human_color, Color::Black);
         let session = app.game_session.as_ref().unwrap();
